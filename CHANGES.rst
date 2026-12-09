@@ -5,6 +5,15 @@
 6.5 (unreleased)
 ================
 
+- Add ``ZODB.FileStorage.recovery``: advance a lagging FileStorage
+  backup toward a target transaction using a set of primary
+  ``Data.fs`` images.  Only transactions whose chain back to the
+  backup's confirmed tip is fully evidenced are copied; packed-away or
+  half-written history is never used as evidence.  Conflicting
+  evidence is reported without touching the backup, and gaps are
+  reported while delivering the verifiable prefix.  See
+  ``ZODB.FileStorage.recovery.recover``.
+
 - Fix ``fsrecover`` skipping the intact transaction that follows a
   transaction whose data records could not be copied.
 
