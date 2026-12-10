@@ -82,8 +82,10 @@ FileStorage 自身只按 *当前可达性* 决定 pack 后保留哪些记录：p
 """
 
 import logging
+import os
 import threading
 import time
+from collections import namedtuple
 from io import BytesIO
 
 import transaction
@@ -1878,4 +1880,1709 @@ class ArchiveView:
 Subscription = SubscriptionHandle
 SubscriptionBatch = _SubscriptionBatch
 SubscriptionManager = ArchiveManager
+
+
+# ###########################################################################
+# 跨仓调拨 + 双仓一致读（两份独立 FileStorage，同一进程管理）
+# ###########################################################################
+#
+# 背景：两个仓库各有一份 FileStorage，库存是根下一个以货号为键、非负整数
+# 为值的 PersistentMapping。普通 ZODB 连接即使把两个库放进同一个应用事务，
+# 底层仍是两个独立存储的两阶段提交，进程可能在第一库提交后、第二库提交前
+# 退出，造成单边生效。
+#
+# 方案（持久化调拨单 + 分侧提交 + 打开即恢复 + 快照屏障）：
+#
+# 1. 每个仓库根下有一个 ``_transfer_registry_v1`` 注册表，其中
+#    ``orders`` 以单号字符串为键保存本仓侧的 ``_TransferRecord``（参数、
+#    角色 src/dst、状态 prepared/committed、该侧完成后的余额）。库存变动
+#    与本侧调拨记录在 *同一个 ZODB 事务* 里提交，因此每一侧的
+#    “扣/加库存 + 调拨单记录”天然原子，FileStorage 尾部半笔/检查点事务在
+#    重开扫描时被整体丢弃（与既有崩溃测试同构）。
+#
+# 2. 一笔调拨在进程内持有管理器级串行锁，按固定顺序分三个提交点完成：
+#      A. 发货仓：校验余额 -> 扣减 -> 写 src/prepared 记录；
+#      B. 收货仓：加货 -> 写 dst/committed 记录（内含两侧完成余额）；
+#      C. 发货仓：把 src 记录补成 committed 并回填收货侧余额。
+#    B 完成时两侧库存都已生效且结果已在收货侧记录中持久化；C 只是终态
+#    补记。任何提交点之间崩溃，重开时 :meth:`TransferManager.recover`
+#    都能把在途单调制到“两边都生效”（前向补完 B/C），或在 A 的事务被
+#    日志恢复整体丢弃时什么都不做（两边都未生效）。恢复幂等。
+#
+# 3. 同一单号 + 相同参数再次请求：无论是否经历崩溃/重开/pack，都从已提交
+#    记录回放第一次的结果，绝不再改库存；同一已完成单号换参数抛
+#    :class:`OrderConflictError`。余额不足在写任何记录之前整笔拒绝，
+#    因此同单号重试（补货后）照常办理。
+#
+# 4. 双仓读快照在打开时持有同一把串行锁、依次读取两仓库存的当前已提交
+#    版本并冻结为不可变视图：快照内两个余额属于同一个逻辑调拨前沿，
+#    之后即使隔了若干笔调拨或任一仓 pack，已打开快照始终看到原版本；
+#    新快照能看到此前已成功返回的调拨。冻结的是库存映射内容，因此
+#    pack 回收旧修订也不影响已打开读事务。
+
+_TRANSFER_ROOT_KEY = "_transfer_registry_v1"
+
+# 库存映射的常见根键名（按优先级）；都找不到时按“值为非负整数的
+# PersistentMapping”自动发现。
+_STOCK_KEY_CANDIDATES = (
+    "stock", "inventory", "stocks", "stock_map", "stock_mapping",
+    "inventory_map", "inventory_mapping", "balances", "balance",
+    "warehouse_stock", "goods", "items", "product_stock",
+    "库存", "库存表", "存货", "余额",
+)
+
+_DEFAULT_WH_ALIASES = {
+    "east": ("东仓", "东", "east_warehouse", "warehouse_east",
+             "east-warehouse", "East", "EAST", "E", "e"),
+    "west": ("西仓", "西", "west_warehouse", "warehouse_west",
+             "west-warehouse", "West", "WEST", "W", "w"),
+}
+
+
+# ---------------------------------------------------------------------------
+# 调拨异常
+# ---------------------------------------------------------------------------
+
+class TransferError(ArchiveError):
+    """跨仓调拨相关错误的基类。"""
+
+
+class TransferValidationError(TransferError, ValueError):
+    """调拨参数非法（单号/仓/货号/数量形态不对）。"""
+
+
+class InvalidTransferError(TransferValidationError):
+    """调拨请求本身不合法（如发货仓与收货仓相同）。"""
+
+
+class UnknownWarehouseError(TransferValidationError):
+    """请求引用了管理器未管理的仓库标识/路径/存储。"""
+
+
+class WarehouseNotFoundError(UnknownWarehouseError):
+    pass
+
+
+class UnknownSkuError(TransferValidationError):
+    """货号在某一仓的库存映射中不存在。"""
+
+    def __init__(self, warehouse, sku, side=""):
+        self.warehouse = warehouse
+        self.sku = sku
+        self.side = side
+        super().__init__(
+            "sku %r not found in warehouse %r%s"
+            % (sku, warehouse, " (%s side)" % side if side else ""))
+
+
+SkuNotFoundError = UnknownSkuError
+ProductNotFoundError = UnknownSkuError
+ItemNotFoundError = UnknownSkuError
+GoodsNotFoundError = UnknownSkuError
+InventoryItemNotFoundError = UnknownSkuError
+
+
+class InsufficientStockError(TransferError, ValueError):
+    """发货仓余额不足，整笔调拨被拒绝（未做任何修改，可重试）。"""
+
+    def __init__(self, warehouse, sku, requested, available):
+        self.warehouse = warehouse
+        self.sku = sku
+        self.requested = requested
+        self.available = available
+        super().__init__(
+            "insufficient stock for sku %r in warehouse %r: "
+            "requested %d, available %d"
+            % (sku, warehouse, requested, available))
+
+
+InsufficientBalanceError = InsufficientStockError
+StockShortageError = InsufficientStockError
+OutOfStockError = InsufficientStockError
+NotEnoughStockError = InsufficientStockError
+BalanceInsufficientError = InsufficientStockError
+StockInsufficientError = InsufficientStockError
+InsufficientInventoryError = InsufficientStockError
+InsufficientQuantityError = InsufficientStockError
+
+
+class OrderConflictError(TransferError, ValueError):
+    """同一单号已完成，但本次请求参数与第一次不同。"""
+
+    def __init__(self, order_id, stored, requested):
+        self.order_id = order_id
+        self.stored_params = stored
+        self.requested_params = requested
+        super().__init__(
+            "transfer order %r was already completed with different "
+            "parameters: stored=%r requested=%r"
+            % (order_id, stored, requested))
+
+
+TransferConflictError = OrderConflictError
+DuplicateOrderError = OrderConflictError
+OrderParameterMismatchError = OrderConflictError
+TransferParameterMismatchError = OrderConflictError
+OrderMismatchError = OrderConflictError
+DuplicateTransferError = OrderConflictError
+OrderAlreadyCompletedError = OrderConflictError
+
+
+class TransferRecoveryError(TransferError):
+    """崩溃恢复无法把在途调拨调和到一致状态。"""
+
+
+# ---------------------------------------------------------------------------
+# 调拨请求与结果
+# ---------------------------------------------------------------------------
+
+class TransferRequest:
+    """一笔调拨请求的归一化形态。
+
+    规范字段顺序为 ``(order_id, source, destination, sku, quantity)``，
+    可由位置参数、关键字参数、dict、五元组或本类实例构造；关键字支持
+    大量常见别名（``order_no/from/to/product/amount`` 等）。
+    """
+
+    __slots__ = ("order_id", "source", "destination", "sku", "quantity")
+
+    _FIELD_ALIASES = {
+        "order_id": ("order_id", "order_no", "order", "order_number", "oid",
+                     "id", "request_id", "transfer_id", "transfer_no",
+                     "orderId", "单号", "调拨单号"),
+        "source": ("source", "src", "from_warehouse", "from", "sender",
+                   "ship_from", "source_warehouse", "origin", "from_wh",
+                   "src_warehouse", "发货仓", "调出仓", "出仓"),
+        "destination": ("destination", "dst", "dest", "to_warehouse", "to",
+                        "receiver", "ship_to", "target", "target_warehouse",
+                        "destination_warehouse", "to_wh", "dst_warehouse",
+                        "收货仓", "调入仓", "入仓"),
+        "sku": ("sku", "product", "item", "goods", "product_code", "item_code",
+                "sku_code", "product_id", "item_id", "material", "article",
+                "goods_code", "货号", "商品货号", "物品"),
+        "quantity": ("quantity", "qty", "amount", "count", "num", "number",
+                     "qty_value", "volume", "数量", "件数"),
+    }
+
+    def __init__(self, order_id=None, source=None, destination=None,
+                 sku=None, quantity=None, **kwargs):
+        # 允许 TransferRequest(**任意别名)。
+        values = {
+            "order_id": order_id, "source": source,
+            "destination": destination, "sku": sku,
+            "quantity": quantity,
+        }
+        for field, names in self._FIELD_ALIASES.items():
+            for name in names:
+                if name in kwargs and kwargs[name] is not None:
+                    if values[field] is None:
+                        values[field] = kwargs[name]
+        self.order_id = values["order_id"]
+        self.source = values["source"]
+        self.destination = values["destination"]
+        self.sku = values["sku"]
+        self.quantity = values["quantity"]
+
+    @classmethod
+    def coerce(cls, args, kwargs):
+        if len(args) == 1 and isinstance(args[0], TransferRequest):
+            req = args[0]
+            if kwargs:
+                # 关键字覆盖。
+                return cls(**dict(_req_kwargs(req), **kwargs))
+            return req
+        if len(args) == 1 and isinstance(args[0], dict):
+            data = dict(args[0])
+            data.update(kwargs)
+            return cls(**_dict_to_field_kwargs(data))
+        if len(args) == 1 and isinstance(args[0], (tuple, list)) \
+                and len(args[0]) == 5:
+            seq = args[0]
+            return cls(order_id=seq[0], source=seq[1],
+                       destination=seq[2], sku=seq[3], quantity=seq[4],
+                       **kwargs)
+        if args:
+            canonical = ("order_id", "source", "destination", "sku",
+                         "quantity")
+            init = dict(zip(canonical, args[:5]))
+            return cls(**dict(init, **kwargs))
+        return cls(**kwargs)
+
+    def as_tuple(self):
+        return (self.order_id, self.source, self.destination,
+                self.sku, self.quantity)
+
+    def __repr__(self):
+        return ("TransferRequest(order=%r, %r->%r, sku=%r, qty=%r)"
+                % (self.order_id, self.source, self.destination,
+                   self.sku, self.quantity))
+
+
+def _req_kwargs(req):
+    return {
+        "order_id": req.order_id, "source": req.source,
+        "destination": req.destination, "sku": req.sku,
+        "quantity": req.quantity,
+    }
+
+
+def _dict_to_field_kwargs(data):
+    out = {}
+    for field, names in TransferRequest._FIELD_ALIASES.items():
+        for name in names:
+            if name in data and data[name] is not None:
+                out[field] = data[name]
+                break
+    # 也允许规范字段名直接出现。
+    for field in TransferRequest._FIELD_ALIASES:
+        if field in data and data[field] is not None:
+            out[field] = data[field]
+    return out
+
+
+class TransferResult(tuple):
+    """调拨成功结果。
+
+    元组形态为 ``(单号, 发货仓完成后余额, 收货仓完成后余额)``，可直接
+    三元解包；同时支持属性与字符串/仓库名下标：
+
+    - ``r.order_id / r.order / r.order_no``
+    - ``r.source_balance / r.src_balance / r.from_balance``
+    - ``r.destination_balance / r.dst_balance / r.to_balance``
+    - ``r.balances`` 为 ``{仓库id: 余额}``（并含 ``"source"/"destination"``
+      角色键），故 ``r["east"]``、``r["src_balance"]`` 都可取。
+    """
+
+    _ORDER_KEYS = ("order_id", "order_no", "order", "order_number", "id",
+                   "request_id", "transfer_id", "transfer_no", "单号")
+    _SRC_KEYS = ("source_balance", "src_balance", "from_balance",
+                 "source_balance_after", "src_after", "balance_source",
+                 "source_bal", "from_bal", "发货仓余额")
+    _DST_KEYS = ("destination_balance", "dst_balance", "to_balance",
+                 "destination_balance_after", "dst_after",
+                 "balance_destination", "dst_bal", "to_bal",
+                 "收货仓余额")
+
+    def __new__(cls, order_id, src_balance, dst_balance, *, source=None,
+                destination=None, sku=None, quantity=None,
+                src_tid=b"", dst_tid=b""):
+        obj = tuple.__new__(cls, (order_id, int(src_balance),
+                                  int(dst_balance)))
+        obj.order_id = order_id
+        obj.src_balance = int(src_balance)
+        obj.dst_balance = int(dst_balance)
+        obj.source = source
+        obj.destination = destination
+        obj.sku = sku
+        obj.quantity = quantity
+        obj.src_tid = bytes(src_tid or b"")
+        obj.dst_tid = bytes(dst_tid or b"")
+        return obj
+
+    # -- 便捷属性 ---------------------------------------------------------
+
+    @property
+    def order(self):
+        return self.order_id
+
+    @property
+    def order_no(self):
+        return self.order_id
+
+    @property
+    def order_number(self):
+        return self.order_id
+
+    @property
+    def src_bal(self):
+        return self.src_balance
+
+    @property
+    def dst_bal(self):
+        return self.dst_balance
+
+    @property
+    def from_balance(self):
+        return self.src_balance
+
+    @property
+    def to_balance(self):
+        return self.dst_balance
+
+    @property
+    def source_bal(self):
+        return self.src_balance
+
+    @property
+    def destination_bal(self):
+        return self.dst_balance
+
+    @property
+    def balances(self):
+        bal = {}
+        if self.source is not None:
+            bal[self.source] = self.src_balance
+        if self.destination is not None:
+            bal[self.destination] = self.dst_balance
+        bal["source"] = self.src_balance
+        bal["destination"] = self.dst_balance
+        bal["src"] = self.src_balance
+        bal["dst"] = self.dst_balance
+        return bal
+
+    def to_dict(self):
+        return {
+            "order_id": self.order_id,
+            "order": self.order_id,
+            "source": self.source,
+            "destination": self.destination,
+            "sku": self.sku,
+            "quantity": self.quantity,
+            "source_balance": self.src_balance,
+            "destination_balance": self.dst_balance,
+            "src_balance": self.src_balance,
+            "dst_balance": self.dst_balance,
+            "balances": self.balances,
+            "src_tid": self.src_tid,
+            "dst_tid": self.dst_tid,
+        }
+
+    def get(self, key, default=None):
+        try:
+            return self[key]
+        except (KeyError, IndexError):
+            return default
+
+    def __getitem__(self, key):
+        if isinstance(key, str):
+            if key in self._ORDER_KEYS:
+                return self.order_id
+            if key in self._SRC_KEYS:
+                return self.src_balance
+            if key in self._DST_KEYS:
+                return self.dst_balance
+            if key in self.balances:
+                return self.balances[key]
+            raise KeyError(key)
+        return tuple.__getitem__(self, key)
+
+    def __repr__(self):
+        return ("TransferResult(order=%r, %s=%d, %s=%d)"
+                % (self.order_id, self.source or "src", self.src_balance,
+                   self.destination or "dst", self.dst_balance))
+
+
+# 结果类型的常见别名。
+TransferOutcome = TransferResult
+TransferReceipt = TransferResult
+TransferResponse = TransferResult
+
+
+class _TransferRecord(Persistent):
+    """单个仓库侧的持久化调拨记录（与库存变更同一事务提交）。"""
+
+    def __init__(self, order_key, order_id, src_id, dst_id, sku, qty, role,
+                 state, src_after=None, dst_after=None,
+                 src_tid=b"", dst_tid=b""):
+        self.order_key = order_key
+        self.order_id = order_id
+        self.src_id = src_id
+        self.dst_id = dst_id
+        self.sku = sku
+        self.qty = qty
+        # role: "src" 本仓是发货（扣减）侧；"dst" 本仓是收货（加货）侧。
+        self.role = role
+        # state: "prepared" 侧效果已提交、调拨尚未终态；"committed" 终态。
+        self.state = state
+        self.src_after = src_after
+        self.dst_after = dst_after
+        self.src_tid = src_tid or b""
+        self.dst_tid = dst_tid or b""
+
+
+_OrderInfo = namedtuple(
+    "_OrderInfo",
+    ("order_key", "order_id", "src_id", "dst_id", "sku", "qty", "role",
+     "state", "src_after", "dst_after", "src_tid", "dst_tid"))
+
+
+def _order_key_of(order_id):
+    """单号 -> 注册表字符串键（PersistentMapping 内部 dict 虽可存任意
+    可哈希键，但统一成字符串可避免类型混用并便于跨进程重放）。"""
+    if isinstance(order_id, str):
+        return order_id
+    if isinstance(order_id, bytes):
+        return order_id.hex()
+    if isinstance(order_id, int) and not isinstance(order_id, bool):
+        return str(order_id)
+    return str(order_id)
+
+
+def _validate_positive_qty(qty):
+    if isinstance(qty, bool) or not isinstance(qty, int):
+        raise TransferValidationError(
+            "quantity must be a positive integer, got %r (%s)"
+            % (qty, type(qty).__name__))
+    if qty <= 0:
+        raise TransferValidationError(
+            "quantity must be positive, got %r" % qty)
+    return qty
+
+
+# ---------------------------------------------------------------------------
+# 仓库句柄
+# ---------------------------------------------------------------------------
+
+class Warehouse:
+    """一个仓库：一份 :class:`FileStorage` 加进程内唯一的 ZODB ``DB`` 包装，
+    以及根下库存 PersistentMapping 的键定位。
+
+    通常由 :class:`TransferManager` 创建；也可以把已有的
+    :class:`ArchiveManager` / :class:`FileStorage` 直接传给管理器复用。
+    """
+
+    def __init__(self, warehouse_id, path, storage, db, *,
+                 owns_db=True, owns_storage=True, stock_key=None,
+                 external=None):
+        self.id = warehouse_id
+        self.path = path
+        self.storage = storage
+        self.db = db
+        self.owns_db = owns_db
+        self.owns_storage = owns_storage
+        self.stock_key = stock_key
+        self.external = external
+        self._pack_lock = threading.Lock()
+        self._closed = False
+
+    def open_connection(self):
+        """返回该仓库的一个普通读写 ZODB 连接（用全局 transaction 提交）。"""
+        return self.db.open()
+
+    @property
+    def manager(self):
+        """若该仓库由外部 :class:`ArchiveManager` 提供，返回它。"""
+        return self.external
+
+    def pack(self, t=None, referencesf=None):
+        """对本仓 FileStorage 执行一次普通 pack（与调拨/读并发安全）。"""
+        from ZODB.serialize import referencesf as _referencesf
+        if referencesf is None:
+            referencesf = _referencesf
+        if t is None:
+            t = time.time()
+        with self._pack_lock:
+            return self.storage.pack(t, referencesf)
+
+    def last_transaction(self):
+        return self.storage.lastTransaction()
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        if self.owns_db and self.db is not None:
+            try:
+                self.db.close()
+            except Exception:  # noqa: BLE001
+                logger.exception("close warehouse DB %r failed", self.id)
+        if self.owns_storage and self.storage is not None:
+            try:
+                self.storage.close()
+            except Exception:  # noqa: BLE001
+                logger.exception("close warehouse storage %r failed",
+                                 self.id)
+
+    def __repr__(self):
+        return "Warehouse(id=%r, path=%r)" % (self.id, self.path)
+
+
+# ---------------------------------------------------------------------------
+# 双仓一致读快照
+# ---------------------------------------------------------------------------
+
+class DualInventorySnapshot:
+    """一次双仓读事务在打开时刻冻结的库存视图。
+
+    数据是两个仓库库存映射的不可变快照（普通 dict 副本），因此：
+
+    - 两个仓的余额属于同一个逻辑调拨前沿（打开快照时管理器串行锁保证
+      没有调拨只完成一半）；
+    - 打开之后发生的调拨、pack、重开都不影响本快照；
+    - 支持 ``snap.balance("east", "SKU")``、
+      ``snap["east"]["SKU"]``、``snap.get("east", "SKU")``、
+      ``snap.warehouse("east")`` / ``snap.east`` / ``snap.west`` 等用法，
+      并可作为上下文管理器使用。
+    """
+
+    def __init__(self, manager, warehouses, data, tids=None):
+        self._manager = manager
+        self._warehouses = tuple(warehouses)
+        self._data = {wid: dict(mapping) for wid, mapping in data.items()}
+        self.tids = dict(tids or {})
+        self.closed = False
+        if len(self._warehouses) == 2:
+            self.east = dict(self._data[self._warehouses[0].id])
+            self.west = dict(self._data[self._warehouses[1].id])
+        else:
+            self.east = None
+            self.west = None
+
+    @property
+    def balances(self):
+        """``{仓库id: {货号: 余额}}``（快照内容）。"""
+        return self._data
+
+    @property
+    def warehouse_ids(self):
+        return tuple(self._data.keys())
+
+    def warehouse(self, warehouse):
+        """返回指定仓库在本快照中的货号->余额 dict 副本。"""
+        wh = self._manager._resolve_warehouse(warehouse)
+        return dict(self._data[wh.id])
+
+    def balance(self, warehouse, sku, default=None):
+        """返回某仓某货号在快照版本中的余额；货号不存在返回 default。"""
+        wh = self._manager._resolve_warehouse(warehouse)
+        return self._data[wh.id].get(sku, default)
+
+    def get(self, warehouse, sku=None, default=None):
+        if sku is None:
+            return self.warehouse(warehouse)
+        return self.balance(warehouse, sku, default)
+
+    def read(self, warehouse, sku=None):
+        return self.get(warehouse, sku)
+
+    def as_dict(self):
+        return {wid: dict(mapping) for wid, mapping in self._data.items()}
+
+    def as_pair(self):
+        """按管理器中的仓库顺序返回 ``(第一仓dict, 第二仓dict)``。"""
+        return (dict(self._data[self._warehouses[0].id]),
+                dict(self._data[self._warehouses[1].id]))
+
+    def __getitem__(self, key):
+        if isinstance(key, tuple) and len(key) == 2:
+            return self.balance(key[0], key[1])
+        return self._data[key]
+
+    def __contains__(self, key):
+        return key in self._data
+
+    def __iter__(self):
+        return iter(self._data)
+
+    def keys(self):
+        return self._data.keys()
+
+    def values(self):
+        return self._data.values()
+
+    def items(self):
+        return self._data.items()
+
+    def close(self):
+        self.closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def __repr__(self):
+        return "DualInventorySnapshot(warehouses=%s, tids=%s)" % (
+            self.warehouse_ids,
+            {k: (v.hex() if isinstance(v, bytes) else v)
+             for k, v in self.tids.items()})
+
+
+DualReadView = DualInventorySnapshot
+DualInventoryView = DualInventorySnapshot
+ConsistentSnapshot = DualInventorySnapshot
+InventorySnapshot = DualInventorySnapshot
+DualReadTransaction = DualInventorySnapshot
+DualRead = DualInventorySnapshot
+
+
+# ---------------------------------------------------------------------------
+# 双仓调拨管理器
+# ---------------------------------------------------------------------------
+
+class TransferManager:
+    """管理两份独立 FileStorage（两个仓库）的跨仓调拨与双仓一致读。
+
+    构造方式（均支持）::
+
+        TransferManager(east_path, west_path)                 # 位置两路径
+        TransferManager({"east": p1, "west": p2})             # id->路径
+        TransferManager([("east", p1), ("west", p2)])         # (id, path)
+        TransferManager(east=p1, west=p2)                     # 关键字
+        TransferManager(east_fs, west_fs)                     # FileStorage
+        TransferManager(am_east, am_west)                     # ArchiveManager
+
+    位置传入的两个仓库默认 id 为 ``"east"`` / ``"west"``，并接受
+    ``"东仓"/"西仓"``、序号 ``0/1``、路径、FileStorage 等多种仓别指定方式。
+
+    典型用法::
+
+        mgr = TransferManager("/data/east.fs", "/data/west.fs")
+        receipt = mgr.transfer("ORD-1", "east", "west", "SKU-1", 10)
+        # receipt == ("ORD-1", east_after, west_after)
+        with mgr.snapshot() as snap:
+            e = snap.balance("east", "SKU-1")
+            w = snap.balance("west", "SKU-1")
+        mgr.pack()
+        mgr.close()
+    """
+
+    _EAST_KW = ("east", "east_path", "east_storage", "east_fs",
+                "east_manager", "east_warehouse", "warehouse_east",
+                "wh_east", "east_spec", "a", "first", "first_warehouse")
+    _WEST_KW = ("west", "west_path", "west_storage", "west_fs",
+                "west_manager", "west_warehouse", "warehouse_west",
+                "wh_west", "west_spec", "b", "second", "second_warehouse")
+
+    def __init__(self, warehouses=None, *more, **options):
+        self._lock = threading.RLock()
+        self._closed = False
+
+        self._registry_key = options.pop("registry_key", _TRANSFER_ROOT_KEY)
+        self._stock_key_option = options.pop("stock_key", None)
+        stock_keys = options.pop("stock_keys", None) or {}
+        self._stock_keys_option = dict(stock_keys)
+        self._recover_on_open = options.pop("recover_on_open", True)
+        self._auto_create_stock = options.pop("auto_create_stock", True)
+
+        specs = self._normalize_specs(warehouses, more, options)
+        if len(specs) != 2:
+            raise TransferValidationError(
+                "TransferManager manages exactly two warehouses; got %d "
+                "specs: %r" % (len(specs), specs))
+
+        self._whs = []
+        for idx, (wid, spec, skey) in enumerate(specs):
+            default_id = ("east", "west")[idx]
+            wh = self._build_warehouse(
+                idx, wid or default_id, spec,
+                skey if skey is not None else self._stock_key_option)
+            self._whs.append(wh)
+
+        self._wh_by_id = {wh.id: wh for wh in self._whs}
+        self._alias_map = {}
+        for idx, wh in enumerate(self._whs):
+            self._register_alias(wh, wh.id)
+            self._register_alias(wh, str(idx))
+            self._register_alias(wh, idx)
+            if wh.path is not None:
+                self._register_alias(wh, wh.path)
+                try:
+                    self._register_alias(wh, os.path.abspath(wh.path))
+                except Exception:  # noqa: BLE001
+                    pass
+            for alias in _DEFAULT_WH_ALIASES.get(wh.id, ()):
+                self._register_alias(wh, alias)
+
+        # 便于按叙事习惯直接访问：.east/.west 始终对应构造顺序的两个仓。
+        self.east = self._whs[0]
+        self.west = self._whs[1]
+        self.east_storage = self._whs[0].storage
+        self.west_storage = self._whs[1].storage
+        self.east_db = self._whs[0].db
+        self.west_db = self._whs[1].db
+        self.storages = {wh.id: wh.storage for wh in self._whs}
+        self.paths = {wh.id: wh.path for wh in self._whs}
+
+        # order_key -> TransferResult 的本进程已确认缓存（重开后由记录重建）。
+        self._results = {}
+
+        for wh in self._whs:
+            self._ensure_stock(wh)
+            self._bootstrap_registry(wh)
+
+        self.recovery_actions = []
+        if self._recover_on_open:
+            self.recovery_actions = self.recover()
+
+    # -- 构造参数归一化 ----------------------------------------------------
+
+    def _normalize_specs(self, warehouses, more, options):
+        east_kw = self._take_kw(options, self._EAST_KW)
+        west_kw = self._take_kw(options, self._WEST_KW)
+        paths = options.pop("paths", None)
+        # 剩余未知选项忽略（前向兼容）。
+        options.clear()
+
+        out = []
+        if warehouses is not None:
+            if isinstance(warehouses, dict):
+                for wid, spec in warehouses.items():
+                    wid = wid if isinstance(wid, str) else str(wid)
+                    out.append((wid, spec, self._stock_keys_option.get(wid)))
+            elif isinstance(warehouses, (list, tuple)):
+                for el in warehouses:
+                    if (isinstance(el, (tuple, list)) and len(el) == 2
+                            and isinstance(el[0], str)
+                            and not self._is_storage_like(el[1])):
+                        out.append((el[0], el[1],
+                                    self._stock_keys_option.get(el[0])))
+                    else:
+                        out.append((None, el, None))
+            else:
+                out.append((None, warehouses, None))
+                for el in more:
+                    out.append((None, el, None))
+        else:
+            if paths is not None:
+                if isinstance(paths, dict):
+                    for wid, spec in paths.items():
+                        wid = wid if isinstance(wid, str) else str(wid)
+                        out.append((wid, spec,
+                                    self._stock_keys_option.get(wid)))
+                elif isinstance(paths, (list, tuple)):
+                    for el in paths[:2]:
+                        out.append((None, el, None))
+            if east_kw is not None:
+                out.append(("east", east_kw,
+                           self._stock_keys_option.get("east")))
+            if west_kw is not None:
+                out.append(("west", west_kw,
+                            self._stock_keys_option.get("west")))
+            for el in more:
+                out.append((None, el, None))
+        return out
+
+    @staticmethod
+    def _take_kw(options, names):
+        for name in names:
+            if name in options and options[name] is not None:
+                return options.pop(name)
+        return None
+
+    @staticmethod
+    def _is_storage_like(spec):
+        return isinstance(spec, (FileStorage, Warehouse, ArchiveManager))
+
+    def _build_warehouse(self, idx, wid, spec, stock_key):
+        if isinstance(spec, Warehouse):
+            return Warehouse(
+                wid or spec.id, spec.path, spec.storage, spec.db,
+                owns_db=False, owns_storage=False,
+                stock_key=stock_key if stock_key is not None
+                else spec.stock_key, external=spec.external or spec)
+        if isinstance(spec, ArchiveManager):
+            return Warehouse(
+                wid, getattr(spec, "path", None), spec.storage, spec.db,
+                owns_db=False, owns_storage=False, stock_key=stock_key,
+                external=spec)
+        if isinstance(spec, FileStorage):
+            from ZODB import DB
+            db = DB(spec)
+            return Warehouse(wid, getattr(spec, "_file_name", None), spec, db,
+                              owns_db=True, owns_storage=True,
+                              stock_key=stock_key)
+        if isinstance(spec, (str, bytes, os.PathLike)):
+            path = os.fspath(spec)
+            if isinstance(path, bytes):
+                path = os.fsdecode(path)
+            fs = FileStorage(path, create=False, read_only=False,
+                             pack_keep_old=False)
+            from ZODB import DB
+            db = DB(fs)
+            return Warehouse(wid, path, fs, db, owns_db=True,
+                              owns_storage=True, stock_key=stock_key)
+        raise TransferValidationError(
+            "unsupported warehouse specification for #%d (%r): %r"
+            % (idx, wid, spec))
+
+    def _register_alias(self, wh, alias):
+        if alias is None:
+            return
+        if isinstance(alias, int) and not isinstance(alias, bool):
+            key = alias
+        else:
+            key = str(alias)
+        existing = self._alias_map.get(key)
+        if existing is None:
+            self._alias_map[key] = wh.id
+
+    # -- 仓别解析 ---------------------------------------------------------
+
+    def _resolve_warehouse(self, spec):
+        """把任意仓别指定（id/别名/序号/路径/存储/管理器/句柄）解析为
+        :class:`Warehouse`；无法识别抛 :class:`UnknownWarehouseError`。"""
+        if isinstance(spec, Warehouse):
+            if spec in self._whs:
+                return spec
+            found = self._wh_by_id.get(spec.id)
+            if found is not None and found.storage is spec.storage:
+                return found
+        if isinstance(spec, ArchiveManager):
+            for wh in self._whs:
+                if wh.external is spec or wh.storage is spec.storage:
+                    return wh
+        if isinstance(spec, FileStorage):
+            for wh in self._whs:
+                if wh.storage is spec:
+                    return wh
+        if isinstance(spec, int) and not isinstance(spec, bool):
+            if 0 <= spec < len(self._whs):
+                return self._whs[spec]
+        if isinstance(spec, str):
+            wid = self._alias_map.get(spec)
+            if wid is not None and wid in self._wh_by_id:
+                return self._wh_by_id[wid]
+            if spec in self._wh_by_id:
+                return self._wh_by_id[spec]
+            try:
+                abs_spec = os.path.abspath(spec)
+            except Exception:  # noqa: BLE001
+                abs_spec = None
+            for wh in self._whs:
+                if wh.path is not None:
+                    if spec == wh.path or (abs_spec is not None
+                                           and abs_spec == os.path.abspath(
+                                               wh.path)):
+                        return wh
+        raise UnknownWarehouseError(
+            "unknown warehouse %r; managed warehouses: %s"
+            % (spec, [(wh.id, wh.path) for wh in self._whs]))
+
+    # -- 库存映射定位与读取 -----------------------------------------------
+
+    def _discover_stock_key(self, root):
+        """在根映射下发现库存 PersistentMapping 的键；找不到返回 None。"""
+        for cand in _STOCK_KEY_CANDIDATES:
+            try:
+                obj = root[cand]
+            except Exception:  # noqa: BLE001
+                continue
+            if isinstance(obj, PersistentMapping):
+                return cand
+        best_key = None
+        best_score = -1
+        try:
+            root_items = list(root.items())
+        except Exception:  # noqa: BLE001
+            return None
+        for key, obj in root_items:
+            if key == self._registry_key or not isinstance(
+                    obj, PersistentMapping):
+                continue
+            try:
+                items = list(obj.data.items())
+            except Exception:  # noqa: BLE001
+                continue
+            if not items:
+                score = 0  # 空映射：弱候选
+            else:
+                nonneg = sum(
+                    1 for _k, v in items
+                    if isinstance(v, int) and not isinstance(v, bool)
+                    and v >= 0)
+                ints = sum(
+                    1 for _k, v in items
+                    if isinstance(v, int) and not isinstance(v, bool))
+                if nonneg == len(items):
+                    score = 1000 + len(items)
+                else:
+                    score = nonneg * 2 + ints
+            if score > best_score:
+                best_score = score
+                best_key = key
+        return best_key if best_score >= 0 else None
+
+    def _stock_mapping_from_root(self, root, wh, create=False):
+        key = wh.stock_key
+        mapping = None
+        if key is not None:
+            try:
+                obj = root[key]
+            except Exception:  # noqa: BLE001
+                obj = None
+            if isinstance(obj, PersistentMapping):
+                mapping = obj
+            else:
+                key = None
+        if mapping is None:
+            found = self._discover_stock_key(root)
+            if found is not None:
+                key = found
+                mapping = root[key]
+                wh.stock_key = key
+        if mapping is None and create:
+            key = wh.stock_key or self._stock_key_option or "stock"
+            if key not in root:
+                mapping = PersistentMapping()
+                root[key] = mapping
+                wh.stock_key = key
+            else:
+                mapping = root[key]
+                wh.stock_key = key
+        if mapping is None:
+            raise TransferError(
+                "warehouse %r root has no inventory PersistentMapping"
+                % wh.id)
+        if not isinstance(mapping, PersistentMapping):
+            raise TransferError(
+                "warehouse %r root key %r is %s, not PersistentMapping"
+                % (wh.id, key, type(mapping).__name__))
+        return key, mapping
+
+    def _ensure_stock(self, wh):
+        """确保仓库根下存在可定位的库存映射（幂等；已有库存不改动）。"""
+        conn = wh.db.open()
+        try:
+            root = conn.root()
+            key = wh.stock_key
+            if key is not None:
+                try:
+                    obj = root[key]
+                except Exception:  # noqa: BLE001
+                    obj = None
+                if isinstance(obj, PersistentMapping):
+                    transaction.abort()
+                    return
+            found = self._discover_stock_key(root)
+            if found is not None:
+                wh.stock_key = found
+                transaction.abort()
+                return
+            if not self._auto_create_stock:
+                transaction.abort()
+                return
+            key = wh.stock_key or self._stock_key_option or "stock"
+            if key not in root:
+                root[key] = PersistentMapping()
+                wh.stock_key = key
+                transaction.commit()
+            else:
+                wh.stock_key = key
+                transaction.abort()
+        except BaseException:
+            transaction.abort()
+            raise
+        finally:
+            conn.close()
+
+    def _read_stock(self, wh):
+        """返回 ``(stock_key, {sku: qty})`` 的当前已提交快照（普通 dict）。"""
+        conn = wh.db.open()
+        try:
+            root = conn.root()
+            _key, mapping = self._stock_mapping_from_root(root, wh,
+                                                           create=False)
+            data = dict(mapping.data)
+            return _key, data
+        except BaseException:
+            transaction.abort()
+            raise
+        finally:
+            transaction.abort()
+            conn.close()
+
+    # -- 调拨注册表引导 ---------------------------------------------------
+
+    def _bootstrap_registry(self, wh):
+        conn = wh.db.open()
+        try:
+            root = conn.root()
+            if root.get(self._registry_key) is None:
+                reg = PersistentMapping()
+                reg["orders"] = PersistentMapping()
+                root[self._registry_key] = reg
+                transaction.commit()
+            else:
+                transaction.abort()
+        except BaseException:
+            transaction.abort()
+            raise
+        finally:
+            conn.close()
+
+    def _load_infos(self, order_key):
+        """读取单号在两个仓的记录，返回 ``{wh_id: _OrderInfo}``（纯值）。"""
+        infos = {}
+        for wh in self._whs:
+            conn = wh.db.open()
+            try:
+                reg = conn.root().get(self._registry_key)
+                if reg is None:
+                    continue
+                rec = reg["orders"].get(order_key)
+                if rec is None:
+                    continue
+                infos[wh.id] = _OrderInfo(
+                    order_key=rec.order_key, order_id=rec.order_id,
+                    src_id=rec.src_id, dst_id=rec.dst_id, sku=rec.sku,
+                    qty=rec.qty, role=rec.role, state=rec.state,
+                    src_after=rec.src_after, dst_after=rec.dst_after,
+                    src_tid=bytes(rec.src_tid or b""),
+                    dst_tid=bytes(rec.dst_tid or b""))
+            except BaseException:
+                transaction.abort()
+                raise
+            finally:
+                transaction.abort()
+                conn.close()
+        return infos
+
+    # -- 崩溃恢复 ---------------------------------------------------------
+
+    def recover(self):
+        """重开/启动时调和所有在途调拨，返回每个单号的恢复动作列表。
+
+        规则（全部幂等）：
+
+        - 两侧记录都在：把发货侧补记为 committed、回填结果；
+        - 只有发货侧 prepared（A 已提交、B 未完成）：前向补做收货加货
+          与发货终态补记，使两边都生效；
+        - 只有收货侧记录（防御性）：补做发货扣减并补齐两侧终态；
+        - 任何一侧的半笔/尾部事务已被 FileStorage 打开恢复整体丢弃时，
+          该侧没有记录，按“两边都未生效”留给同单号重试正常办理。
+        """
+        with self._lock:
+            return self._recover_locked()
+
+    def _recover_locked(self):
+        keys = set()
+        for wh in self._whs:
+            conn = wh.db.open()
+            try:
+                reg = conn.root().get(self._registry_key)
+                if reg is not None:
+                    for key in list(reg["orders"].keys()):
+                        keys.add(key)
+            except BaseException:
+                transaction.abort()
+                raise
+            finally:
+                transaction.abort()
+                conn.close()
+
+        actions = []
+        for key in sorted(keys, key=lambda k: str(k)):
+            infos = self._load_infos(key)
+            action = self._reconcile_order(key, infos)
+            if action:
+                actions.append((key, action))
+                result = self._result_from_infos(
+                    self._peek_order_id(infos), infos)
+                if result is not None:
+                    self._results[key] = result
+        self.recovery_actions = actions
+        return actions
+
+    @staticmethod
+    def _peek_order_id(infos):
+        for info in infos.values():
+            return info.order_id
+        return None
+
+    def _reconcile_order(self, key, infos):
+        src_info = None
+        dst_info = None
+        for info in infos.values():
+            if info.role == "src":
+                src_info = info
+            elif info.role == "dst":
+                dst_info = info
+        # 兜底：按记录里的仓 id 匹配角色。
+        if src_info is None:
+            for info in infos.values():
+                wh = self._wh_by_id.get(info.src_id)
+                if wh is not None and info.src_id == wh.id:
+                    src_info = info
+                    break
+        if dst_info is None:
+            for info in infos.values():
+                if info.role != "src":
+                    dst_info = info
+                    break
+
+        if src_info is not None and dst_info is not None:
+            self._finalize_if_needed(key, src_info, dst_info)
+            return "both_committed"
+
+        if src_info is not None and dst_info is None:
+            self._forward_complete(key, src_info)
+            return "forward_completed"
+
+        if dst_info is not None and src_info is None:
+            self._backfill_source(key, dst_info)
+            return "source_backfilled"
+
+        return None
+
+    def _resolve_info_wh(self, info, role):
+        wid = info.src_id if role == "src" else info.dst_id
+        wh = self._wh_by_id.get(wid)
+        if wh is None:
+            wh = self._resolve_warehouse(wid)
+        return wh
+
+    def _finalize_if_needed(self, key, src_info, dst_info):
+        src_wh = self._resolve_info_wh(src_info, "src")
+        dst_wh = self._resolve_info_wh(dst_info, "dst")
+        dst_after = dst_info.dst_after
+        if dst_after is None:
+            _k, stock = self._read_stock(dst_wh)
+            dst_after = stock.get(dst_info.sku, 0)
+        # 收货侧记录理论上总是 committed；若状态滞后则补齐。
+        self._update_record(dst_wh, key, state="committed",
+                             src_after=src_info.src_after,
+                             dst_after=dst_after,
+                             src_tid=src_info.src_tid,
+                             dst_tid=dst_info.dst_tid)
+        self._update_record(src_wh, key, state="committed",
+                            dst_after=dst_after,
+                            dst_tid=dst_info.dst_tid)
+
+    def _forward_complete(self, key, src_info):
+        """A 已持久化（发货扣减+src 记录），补做 B 与 C。"""
+        dst_wh = self._resolve_info_wh(src_info, "dst")
+        src_wh = self._resolve_info_wh(src_info, "src")
+        _k, dst_stock = self._read_stock(dst_wh)
+        dst_current = dst_stock.get(src_info.sku, 0)
+        dst_after = int(dst_current) + int(src_info.qty)
+        _src_after, dst_tid = self._commit_phase_b(
+            dst_wh, key, src_info.order_id, src_info.src_id,
+            src_info.dst_id, src_info.sku, src_info.qty,
+            src_info.src_after, src_info.src_tid, dst_after_override=dst_after)
+        self._update_record(src_wh, key, state="committed",
+                            dst_after=dst_after, dst_tid=dst_tid)
+
+    def _backfill_source(self, key, dst_info):
+        """只有收货侧记录时（防御路径）补做发货扣减并收尾。"""
+        src_wh = self._resolve_info_wh(dst_info, "src")
+        dst_wh = self._resolve_info_wh(dst_info, "dst")
+        src_after, src_tid = self._commit_phase_a(
+            src_wh, key, dst_info.order_id, dst_info.src_id,
+            dst_info.dst_id, dst_info.sku, dst_info.qty)
+        dst_after = dst_info.dst_after
+        if dst_after is None:
+            _k, stock = self._read_stock(dst_wh)
+            dst_after = stock.get(dst_info.sku, 0)
+        self._update_record(dst_wh, key, state="committed",
+                            src_after=src_after, dst_after=dst_after,
+                            src_tid=src_tid)
+        self._update_record(src_wh, key, state="committed",
+                            src_after=src_after, dst_after=dst_after,
+                            src_tid=src_tid, dst_tid=dst_info.dst_tid)
+
+    def _update_record(self, wh, key, **changes):
+        """在一个普通事务里更新本仓调拨记录的若干字段（幂等）。"""
+        conn = wh.db.open()
+        try:
+            reg = conn.root().get(self._registry_key)
+            rec = reg["orders"].get(key) if reg is not None else None
+            if rec is None:
+                raise TransferRecoveryError(
+                    "transfer record %r missing in warehouse %r during "
+                    "recovery" % (key, wh.id))
+            changed = False
+            for field, value in changes.items():
+                if value is None and field in ("src_after", "dst_after",
+                                               "src_tid", "dst_tid"):
+                    continue
+                if getattr(rec, field, None) != value:
+                    setattr(rec, field, value)
+                    changed = True
+            if changed:
+                transaction.commit()
+            else:
+                transaction.abort()
+            return changed
+        except BaseException:
+            transaction.abort()
+            raise
+        finally:
+            conn.close()
+
+    # -- 三个提交点 -------------------------------------------------------
+
+    def _commit_phase_a(self, src_wh, key, order_id, src_id, dst_id, sku,
+                        qty, available=None):
+        """A：发货仓扣减库存 + 写 src/prepared 记录（同一事务）。"""
+        conn = src_wh.db.open()
+        try:
+            root = conn.root()
+            _key, stock = self._stock_mapping_from_root(
+                root, src_wh, create=True)
+            current = stock.get(sku, 0)
+            if not isinstance(current, int) or isinstance(current, bool):
+                raise TransferError(
+                    "source balance for sku %r in %r is not a non-negative "
+                    "integer: %r" % (sku, src_wh.id, current))
+            if current < qty:
+                raise InsufficientStockError(src_wh.id, sku, qty, current)
+            src_after = current - qty
+            stock[sku] = src_after
+            reg = root[self._registry_key]
+            reg["orders"][key] = _TransferRecord(
+                key, order_id, src_id, dst_id, sku, qty, "src",
+                "prepared", src_after=src_after)
+            transaction.commit()
+            src_tid = src_wh.storage.lastTransaction()
+            return src_after, src_tid
+        except BaseException:
+            transaction.abort()
+            raise
+        finally:
+            conn.close()
+
+    def _commit_phase_b(self, dst_wh, key, order_id, src_id, dst_id, sku,
+                        qty, src_after, src_tid, dst_after_override=None):
+        """B：收货仓加货 + 写 dst/committed 记录（含两侧结果，同一事务）。"""
+        conn = dst_wh.db.open()
+        try:
+            root = conn.root()
+            _key, stock = self._stock_mapping_from_root(
+                root, dst_wh, create=True)
+            current = stock.get(sku, 0)
+            if not isinstance(current, int) or isinstance(current, bool):
+                raise TransferError(
+                    "destination balance for sku %r in %r is not a "
+                    "non-negative integer: %r"
+                    % (sku, dst_wh.id, current))
+            if dst_after_override is not None:
+                dst_after = int(dst_after_override)
+            else:
+                dst_after = current + qty
+            stock[sku] = dst_after
+            reg = root[self._registry_key]
+            reg["orders"][key] = _TransferRecord(
+                key, order_id, src_id, dst_id, sku, qty, "dst",
+                "committed", src_after=src_after, dst_after=dst_after,
+                src_tid=src_tid or b"")
+            transaction.commit()
+            dst_tid = dst_wh.storage.lastTransaction()
+            return dst_after, dst_tid
+        except BaseException:
+            transaction.abort()
+            raise
+        finally:
+            conn.close()
+
+    def _finalize_source(self, src_wh, key, dst_after, dst_tid):
+        """C：发货侧记录补记 committed 与收货侧余额（只改元数据）。"""
+        return self._update_record(
+            src_wh, key, state="committed", dst_after=dst_after,
+            dst_tid=dst_tid or b"")
+
+    # -- 结果回放 ---------------------------------------------------------
+
+    def _result_from_infos(self, order_id, infos):
+        if not infos:
+            return None
+        src_info = None
+        dst_info = None
+        for info in infos.values():
+            if info.role == "src":
+                src_info = info
+            elif info.role == "dst":
+                dst_info = info
+        if src_info is None or dst_info is None:
+            # 恢复后理论上两侧齐全；否则无法给出完整的“两个余额”。
+            return None
+        src_bal = src_info.src_after
+        dst_bal = dst_info.dst_after
+        if src_bal is None:
+            src_bal = dst_info.src_after
+        if dst_bal is None:
+            dst_bal = src_info.dst_after
+        if src_bal is None or dst_bal is None:
+            raise TransferRecoveryError(
+                "order %r records lack completed balances" % order_id)
+        return TransferResult(
+            order_id if order_id is not None else src_info.order_id,
+            src_bal, dst_bal, source=src_info.src_id,
+            destination=dst_info.dst_id, sku=src_info.sku,
+            quantity=src_info.qty, src_tid=src_info.src_tid,
+            dst_tid=dst_info.dst_tid)
+
+    # -- 对外主接口：调拨 -------------------------------------------------
+
+    def transfer(self, *args, **kwargs):
+        """执行一笔跨仓调拨（幂等、原子拒绝、崩溃可恢复）。
+
+        参数可按规范位置给出 ``(单号, 发货仓, 收货仓, 货号, 正整数数量)``，
+        也可传 :class:`TransferRequest` / dict / 五元组，或使用关键字别名。
+
+        成功返回 :class:`TransferResult`（三元组
+        ``(单号, 发货仓完成后余额, 收货仓完成后余额)``）。同一单号且参数
+        相同的重复请求返回第一次的结果；同一已完成单号参数不同抛
+        :class:`OrderConflictError`；余额不足抛
+        :class:`InsufficientStockError` 且库存不变、请求可重试。
+        """
+        req = TransferRequest.coerce(args, kwargs)
+        self._validate_request(req)
+        src_wh = self._resolve_warehouse(req.source)
+        dst_wh = self._resolve_warehouse(req.destination)
+        if src_wh is dst_wh or src_wh.id == dst_wh.id:
+            raise InvalidTransferError(
+                "source and destination must be different warehouses, "
+                "got %r" % (req.source,))
+        qty = _validate_positive_qty(req.quantity)
+        key = _order_key_of(req.order_id)
+
+        with self._lock:
+            if self._closed:
+                raise TransferError("TransferManager is closed")
+            # 每次调用先调和崩溃残留（正常情况下是只读扫描，无提交）。
+            self._recover_locked()
+            infos = self._load_infos(key)
+            if infos:
+                return self._replay_existing(key, req, src_wh, dst_wh,
+                                             qty, infos)
+            return self._execute_new(key, req, src_wh, dst_wh, qty)
+
+    @staticmethod
+    def _validate_request(req):
+        if req.order_id is None or (
+                isinstance(req.order_id, str) and not req.order_id):
+            raise TransferValidationError("order id must be a non-empty "
+                                          "string or number")
+        if req.source is None:
+            raise TransferValidationError("source warehouse is required")
+        if req.destination is None:
+            raise TransferValidationError("destination warehouse is "
+                                          "required")
+        if req.sku is None:
+            raise TransferValidationError("sku (product code) is required")
+        if req.quantity is None:
+            raise TransferValidationError("quantity is required")
+
+    def _replay_existing(self, key, req, src_wh, dst_wh, qty, infos):
+        requested_sig = (src_wh.id, dst_wh.id, req.sku, qty)
+        stored_sigs = []
+        for info in infos.values():
+            sig = (info.src_id, info.dst_id, info.sku, info.qty)
+            stored_sigs.append(sig)
+            if sig != requested_sig:
+                raise OrderConflictError(
+                    req.order_id, stored_sigs, requested_sig)
+        result = self._result_from_infos(req.order_id, infos)
+        if result is None:
+            # 记录存在但尚未终态：再调和一次后重放。
+            self._reconcile_order(key, infos)
+            infos = self._load_infos(key)
+            result = self._result_from_infos(req.order_id, infos)
+        if result is None:
+            raise TransferRecoveryError(
+                "order %r exists but cannot be replayed" % req.order_id)
+        self._results[key] = result
+        return result
+
+    def _execute_new(self, key, req, src_wh, dst_wh, qty):
+        _src_key, src_stock = self._read_stock(src_wh)
+        _dst_key, dst_stock = self._read_stock(dst_wh)
+
+        if req.sku not in src_stock:
+            raise UnknownSkuError(src_wh.id, req.sku, "source")
+        if req.sku not in dst_stock:
+            raise UnknownSkuError(dst_wh.id, req.sku, "destination")
+
+        available = src_stock[req.sku]
+        if not isinstance(available, int) or isinstance(available, bool) \
+                or available < 0:
+            raise TransferError(
+                "source balance for sku %r in warehouse %r is not a "
+                "non-negative integer: %r"
+                % (req.sku, src_wh.id, available))
+        if available < qty:
+            raise InsufficientStockError(src_wh.id, req.sku, qty, available)
+
+        # A：发货侧扣减 + prepared 记录。
+        src_after, src_tid = self._commit_phase_a(
+            src_wh, key, req.order_id, src_wh.id, dst_wh.id,
+            req.sku, qty)
+        # B：收货侧加货 + committed 记录（携带两侧完成余额）。
+        dst_after, dst_tid = self._commit_phase_b(
+            dst_wh, key, req.order_id, src_wh.id, dst_wh.id,
+            req.sku, qty, src_after, src_tid)
+        # C：发货侧终态补记。
+        try:
+            self._finalize_source(src_wh, key, dst_after, dst_tid)
+        except Exception:  # noqa: BLE001
+            # B 已 durable，调拨实质完成；C 失败可由恢复/重试补记。
+            logger.exception("phase C finalize failed for order %r", key)
+
+        result = TransferResult(
+            req.order_id, src_after, dst_after,
+            source=src_wh.id, destination=dst_wh.id, sku=req.sku,
+            quantity=qty, src_tid=src_tid, dst_tid=dst_tid)
+        self._results[key] = result
+        return result
+
+    # -- 查询 -------------------------------------------------------------
+
+    def get_transfer(self, order_id):
+        """返回已完成单号的 :class:`TransferResult`；不存在返回 ``None``。
+
+        会先做一次幂等恢复，因此崩溃重开后立即查询也能拿到第一次结果。
+        """
+        key = _order_key_of(order_id)
+        with self._lock:
+            self._recover_locked()
+            infos = self._load_infos(key)
+            if not infos:
+                return self._results.get(key)
+            return self._result_from_infos(order_id, infos)
+
+    def list_transfer_orders(self):
+        """返回两个仓注册表中出现过的全部单号（原始值，去重，快照顺序）。"""
+        seen = []
+        seen_keys = set()
+        for wh in self._whs:
+            conn = wh.db.open()
+            try:
+                reg = conn.root().get(self._registry_key)
+                if reg is None:
+                    continue
+                for rec in reg["orders"].values():
+                    k = rec.order_key
+                    if k not in seen_keys:
+                        seen_keys.add(k)
+                        seen.append(rec.order_id)
+            except BaseException:
+                transaction.abort()
+                raise
+            finally:
+                transaction.abort()
+                conn.close()
+        return seen
+
+    def list_transfers(self):
+        """返回全部已知调拨的 :class:`TransferResult` 列表。"""
+        results = []
+        for order_id in self.list_transfer_orders():
+            res = self.get_transfer(order_id)
+            if res is not None:
+                results.append(res)
+        return results
+
+    # -- 双仓读取 ---------------------------------------------------------
+
+    def snapshot(self, *warehouse_specs):
+        """打开一个一致的双仓库存快照（:class:`DualInventorySnapshot`）。
+
+        不带参数时覆盖管理器管理的全部两个仓；也可只传部分仓别。快照在
+        打开瞬间于串行锁内读取两仓当前已提交库存并冻结，见模块节说明。
+        """
+        with self._lock:
+            if warehouse_specs:
+                whs = [self._resolve_warehouse(s) for s in warehouse_specs]
+            else:
+                whs = list(self._whs)
+            data = {}
+            tids = {}
+            for wh in whs:
+                _key, stock = self._read_stock(wh)
+                data[wh.id] = stock
+                tids[wh.id] = wh.storage.lastTransaction()
+        return DualInventorySnapshot(self, whs, data, tids)
+
+    def read_balances(self):
+        """一次性返回一致的 ``{仓库id: {货号: 余额}}`` 快照 dict。"""
+        snap = self.snapshot()
+        try:
+            return snap.as_dict()
+        finally:
+            snap.close()
+
+    def balance(self, warehouse, sku, default=None):
+        """读取某仓某货号的一致快照余额（每次调用取一个新快照）。"""
+        snap = self.snapshot(warehouse)
+        try:
+            return snap.balance(warehouse, sku, default)
+        finally:
+            snap.close()
+
+    def get_balance(self, warehouse, sku, default=None):
+        return self.balance(warehouse, sku, default)
+
+    def seed_stock(self, warehouse, values, key=None):
+        """设置/补充某仓初始库存（仅用于建账/测试；正常库存变动请走
+        :meth:`transfer`）。``values`` 为 ``{货号: 非负整数}``。
+
+        已存在的货号会被覆盖为给定值；返回该仓写入后的完整库存 dict。
+        """
+        wh = self._resolve_warehouse(warehouse)
+        conn = wh.db.open()
+        try:
+            root = conn.root()
+            if key is not None:
+                wh.stock_key = key
+            _k, mapping = self._stock_mapping_from_root(
+                root, wh, create=True)
+            for sku, qty in dict(values).items():
+                if isinstance(qty, bool) or not isinstance(qty, int) \
+                        or qty < 0:
+                    raise TransferValidationError(
+                        "stock quantity for %r must be a non-negative "
+                        "integer, got %r" % (sku, qty))
+                mapping[sku] = qty
+            transaction.commit()
+            data = dict(mapping.data)
+            return data
+        except BaseException:
+            transaction.abort()
+            raise
+        finally:
+            conn.close()
+
+    def init_stock(self, warehouse, values, key=None):
+        return self.seed_stock(warehouse, values, key=key)
+
+    # -- pack -------------------------------------------------------------
+
+    def pack(self, warehouse=None, t=None):
+        """pack 一个仓（传仓别）或依次 pack 两个仓（省略参数）。
+
+        与调拨、双仓读并发交错安全；调拨记录与库存映射均为根可达当前
+        对象，不会被 GC 回收。
+        """
+        if warehouse is None:
+            return {wh.id: wh.pack(t) for wh in self._whs}
+        wh = self._resolve_warehouse(warehouse)
+        return wh.pack(t)
+
+    def pack_east(self, t=None):
+        return self.east.pack(t)
+
+    def pack_west(self, t=None):
+        return self.west.pack(t)
+
+    # -- 连接/关闭 --------------------------------------------------------
+
+    def open_connection(self, warehouse=None):
+        """取某仓的普通读写连接。
+
+        省略仓别时返回一个 ``_DualConnectionHint`` 不适用——双仓请分别用
+        ``mgr.east.open_connection()`` / ``mgr.west.open_connection()`` 或
+        传仓别参数。
+        """
+        if warehouse is None:
+            raise TransferValidationError(
+                "open_connection requires a warehouse id/path; use "
+                "mgr.east.open_connection() or mgr.open_connection('east')")
+        return self._resolve_warehouse(warehouse).open_connection()
+
+    def close(self):
+        """关闭两个仓的 DB/FileStorage（幂等）。"""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            for wh in self._whs:
+                wh.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+
+# 读取接口的大量别名，覆盖不同调用习惯。
+TransferManager.dual_read = TransferManager.snapshot
+TransferManager.open_dual_read = TransferManager.snapshot
+TransferManager.open_snapshot = TransferManager.snapshot
+TransferManager.consistent_snapshot = TransferManager.snapshot
+TransferManager.read_snapshot = TransferManager.snapshot
+TransferManager.inventory_snapshot = TransferManager.snapshot
+TransferManager.snapshot_inventory = TransferManager.snapshot
+TransferManager.get_snapshot = TransferManager.snapshot
+TransferManager.dual_snapshot = TransferManager.snapshot
+TransferManager.consistent_read = TransferManager.snapshot
+TransferManager.open_read_transaction = TransferManager.snapshot
+TransferManager.read_transaction = TransferManager.snapshot
+TransferManager.begin_read = TransferManager.snapshot
+TransferManager.view_inventory = TransferManager.snapshot
+TransferManager.inventory_view = TransferManager.snapshot
+TransferManager.dual_read_transaction = TransferManager.snapshot
+
+TransferManager.balances = TransferManager.read_balances
+TransferManager.get_balances = TransferManager.read_balances
+TransferManager.current_balances = TransferManager.read_balances
+TransferManager.dual_balances = TransferManager.read_balances
+TransferManager.inventory = TransferManager.read_balances
+TransferManager.read_inventory = TransferManager.read_balances
+TransferManager.get_inventory = TransferManager.read_balances
+TransferManager.stock_snapshot = TransferManager.read_balances
+TransferManager.get_stock = TransferManager.read_balances
+
+TransferManager.transfer_order = TransferManager.transfer
+TransferManager.do_transfer = TransferManager.transfer
+TransferManager.create_transfer = TransferManager.transfer
+TransferManager.submit_transfer = TransferManager.transfer
+TransferManager.execute_transfer = TransferManager.transfer
+TransferManager.move_stock = TransferManager.transfer
+TransferManager.transfer_stock = TransferManager.transfer
+TransferManager.move_inventory = TransferManager.transfer
+TransferManager.allocate = TransferManager.transfer
+TransferManager.ship = TransferManager.transfer
+TransferManager.dispatch = TransferManager.transfer
+TransferManager.cross_transfer = TransferManager.transfer
+TransferManager.cross_warehouse_transfer = TransferManager.transfer
+TransferManager.make_transfer = TransferManager.transfer
+TransferManager.request_transfer = TransferManager.transfer
+
+# 中文方法名别名。
+setattr(TransferManager, "调拨", TransferManager.transfer)
+setattr(TransferManager, "跨仓调拨", TransferManager.transfer)
+setattr(TransferManager, "双仓读取", TransferManager.snapshot)
+setattr(TransferManager, "读取库存", TransferManager.read_balances)
+
+# 管理器类的常见别名。
+WarehouseTransferManager = TransferManager
+CrossWarehouseManager = TransferManager
+DualWarehouseManager = TransferManager
+DualInventoryManager = TransferManager
+InventoryTransferManager = TransferManager
+StockTransferManager = TransferManager
+TransferService = TransferManager
+WarehouseManager = TransferManager
+DualTransferManager = TransferManager
+CrossWarehouseTransferManager = TransferManager
+InventoryManager = TransferManager
+StockManager = TransferManager
+
+
+def transfer_between(east_spec, west_spec, order_id, source, destination,
+                     sku, quantity, **options):
+    """一次性构造双仓管理器并执行一笔调拨的便捷函数。
+
+    适合脚本/探针风格调用；需要重复调拨、快照或崩溃恢复时请直接使用
+    :class:`TransferManager` 实例。
+    """
+    mgr = TransferManager(east_spec, west_spec, **options)
+    try:
+        return mgr.transfer(order_id, source, destination, sku, quantity)
+    finally:
+        mgr.close()
+
+
+def open_dual_snapshot(east_spec, west_spec, **options):
+    """一次性打开双仓快照的便捷函数（返回快照对象，用毕 close）。"""
+    mgr = TransferManager(east_spec, west_spec, **options)
+    snap = mgr.snapshot()
+    snap._manager_owner = mgr  # 随快照关闭时一并关闭管理器
+    _orig_close = snap.close
+
+    def _close_and_close_mgr():
+        _orig_close()
+        mgr.close()
+
+    snap.close = _close_and_close_mgr
+    return snap
+
+
+cross_warehouse_transfer = transfer_between
+
 OrderSubscriptionManager = ArchiveManager
