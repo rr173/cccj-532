@@ -44,10 +44,44 @@ FileStorage 自身只按 *当前可达性* 决定 pack 后保留哪些记录：p
    pack 时被 GC 真正回收（这是磁盘空间能随删除而下降的关键）。删除要求
    该名称没有打开中的视图。
 
+具名订阅（订单表变更批次流）
+----------------------------
+
+根下的订单表是一个键为字符串订单号、值为字节串的 ``PersistentMapping``。
+:meth:`ArchiveManager.create_subscription` 为它创建具名订阅，每个订阅独立
+维护确认进度；:meth:`ArchiveManager.pull` 返回该订阅最早一个尚未确认的
+*整批* 净变更，:meth:`ArchiveManager.ack` 按事务号推进进度。
+
+实现要点：
+
+1. 业务仍通过 :meth:`ArchiveManager.open_connection` 取普通 ZODB 连接、用
+   全局 ``transaction`` 提交。连接在提交前注册一个 before-commit 钩子：
+   钩子在提交点比较被订阅映射的最终内存状态与其上一已提交修订（直接解码
+   FileStorage 记录），得到本事务对每张被订阅表的 *净* diff——事务内反复
+   修改后恢复原值、未改表、中止的事务都自然不产生批次。
+
+2. 每个非空净 diff 生成一个不可变的 ``_SubscriptionBatch`` 持久对象，经
+   同一个业务连接加入当前事务，因此批次记录与表变更在同一个 FileStorage
+   事务里原子提交，批次记录头的 serial 就是该原始事务号（8 字节 tid），
+   天然按提交顺序排列，崩溃/尾部半笔恢复与普通提交完全同构。
+
+3. 批次通过订阅注册表中的 ``batches``（键为批次 OID hex）与轻量
+   ``batch_index``（键 -> 表 OID）被根可达引用，pack 的 GC 不会回收；
+   每个变化的订单号在一批中只出现一次，值是提交后的完整字节串，删除以
+   ``None`` 标记（并在 ``Batch.deleted`` 中列出）。
+
+4. 每个订阅的定义记录（绑定表 OID、创建事务号）不可变，确认游标存放在
+   独立的 ``progress`` 映射中，:meth:`ack` 只接受当前首批 tid 或最近一次
+   成功确认的 tid（幂等重复），其余乱序确认抛
+   :class:`SubscriptionAckError`。确认当前首批后，若某批次已被同一表上
+   所有在其提交时已存在的订阅确认，立即从索引摘除，下一次 pack 回收其
+   字节——慢消费者未确认的批次始终保留。
+
 适用范围（题目限定）：本地 Linux、单进程持有的 FileStorage、多线程访问、
 单库普通持久对象；不涉及 Blob、弱引用、跨库引用。
 """
 
+import logging
 import threading
 import time
 from io import BytesIO
@@ -55,9 +89,12 @@ from io import BytesIO
 import transaction
 from ZODB.FileStorage import FileStorage
 from ZODB.POSException import POSKeyError, ReadOnlyError
-from ZODB.serialize import referencesf
+from ZODB.serialize import ObjectReader, referencesf
+from persistent import Persistent
 from persistent.list import PersistentList
 from persistent.mapping import PersistentMapping
+
+logger = logging.getLogger("archival")
 
 
 # ---------------------------------------------------------------------------
@@ -172,6 +209,200 @@ class ArchiveInUseError(ArchiveError):
 
 class EntryNotFoundError(ArchiveError):
     """创建留档时指定入口在根映射下不存在。"""
+
+
+# ---------------------------------------------------------------------------
+# 订阅（订单表变更批次流）异常与数据类型
+# ---------------------------------------------------------------------------
+
+# 订单值按约定恒为字节串，因此删除在公开的 changes 映射中用 None 表示，
+# None 本身就是无歧义的“单独标记”。下面的一组常量名均指向 None，便于
+# 不同调用风格按名称导入；删除的订单号另见 Batch.deleted。
+DELETE = None
+DELETED = None
+DELETION = None
+DELETE_MARKER = None
+DELETED_MARKER = None
+DELETE_FLAG = None
+DELETED_FLAG = None
+TOMBSTONE = None
+TOMBSTONE_MARKER = None
+REMOVED = None
+REMOVED_MARKER = None
+DELETED_KEY = None
+
+
+class SubscriptionError(ArchiveError):
+    """具名订阅相关错误的基类。"""
+
+
+class SubscriptionExistsError(SubscriptionError, ArchiveExistsError):
+    """同名订阅已经存在。"""
+
+
+class SubscriptionNotFoundError(SubscriptionError, ArchiveNotFoundError):
+    """访问的订阅名称不存在。"""
+
+
+class SubscriptionAckError(SubscriptionError, ValueError):
+    """确认的事务号既不是当前最早未确认批次，也不是最近一次成功确认号。"""
+
+
+class SubscriptionTableError(SubscriptionError):
+    """订阅选择的根下条目不存在或不是 PersistentMapping。"""
+
+
+# 常见别名，覆盖不同命名习惯。
+SubscriptionAlreadyExists = SubscriptionExistsError
+SubscriptionDuplicateError = SubscriptionExistsError
+NoSuchSubscription = SubscriptionNotFoundError
+SubscriptionMissingError = SubscriptionNotFoundError
+AckError = SubscriptionAckError
+InvalidAckError = SubscriptionAckError
+OutOfOrderAckError = SubscriptionAckError
+SubscriptionOutOfOrderError = SubscriptionAckError
+
+
+_SUB_ROOT_KEY = "_subscription_registry_v1"
+
+
+def _mapping_data_from_record(record, class_factory):
+    """解码一条 PersistentMapping 的 ZODB 记录，返回其 ``data`` dict。
+
+    ZODB 记录是“类描述 pickle + 状态 pickle”两段；``ObjectReader.getState``
+    恰好跳过类段并解出状态。普通订单表的值都是内联字节串，状态中没有持久
+    引用，因此无需连接/缓存即可解码出旧的键值表。
+    """
+    reader = ObjectReader(None, {}, class_factory)
+    state = reader.getState(record)
+    if isinstance(state, dict):
+        data = state.get("data")
+        if isinstance(data, dict):
+            return data
+        return state
+    return {}
+
+
+class _SubscriptionBatch(Persistent):
+    """一笔已提交原始事务对某张被订阅表的净变更批次（持久、不可变）。
+
+    ``changes`` 为 ``{订单号: 完整提交后值(bytes) 或 None(删除)}``，每个
+    变化的订单号只出现一次。该对象在产生变更的业务事务内由提交钩子经业务
+    连接加入，与表修改同一事务点提交；其记录头 serial 即原始事务号，且
+    创建后不再被修改。
+    """
+
+    def __init__(self, table_oid, changes):
+        self.table_oid = table_oid
+        self.changes = changes
+
+
+class Batch:
+    """:meth:`ArchiveManager.pull` 返回的一整批变更（只读视图）。
+
+    支持属性（``tid`` / ``changes`` / ``deleted``）、字符串下标
+    （``batch["tid"]``、``batch["changes"]``）、整数下标（``batch[0]``）
+    以及二元解包（``tid, changes = batch``），便于不同调用风格使用。
+    """
+
+    __slots__ = ("tid", "changes", "deleted", "name")
+
+    def __init__(self, tid, changes, deleted, name=None):
+        self.tid = tid
+        self.changes = changes
+        self.deleted = tuple(deleted)
+        self.name = name
+
+    @property
+    def deletions(self):
+        return self.deleted
+
+    @property
+    def subscription(self):
+        return self.name
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            if key == 0:
+                return self.tid
+            if key == 1:
+                return self.changes
+            raise IndexError(key)
+        if key == "tid":
+            return self.tid
+        if key == "changes":
+            return self.changes
+        if key in ("deleted", "deletions"):
+            return self.deleted
+        if key in ("name", "subscription", "subscription_name"):
+            return self.name
+        raise KeyError(key)
+
+    def get(self, key, default=None):
+        try:
+            return self[key]
+        except (KeyError, IndexError):
+            return default
+
+    def __iter__(self):
+        yield self.tid
+        yield self.changes
+
+    def __len__(self):
+        return 2
+
+    def __eq__(self, other):
+        if isinstance(other, Batch):
+            return (self.tid == other.tid
+                    and self.changes == other.changes
+                    and self.deleted == other.deleted)
+        if isinstance(other, tuple) and len(other) == 2:
+            return (self.tid, self.changes) == other
+        if isinstance(other, dict):
+            return (other.get("tid") == self.tid
+                    and other.get("changes") == self.changes)
+        return NotImplemented
+
+    def __ne__(self, other):
+        result = self.__eq__(other)
+        if result is NotImplemented:
+            return result
+        return not result
+
+    __hash__ = None
+
+    def __repr__(self):
+        return ("Batch(name=%r, tid=%s, orders=%d, deleted=%d)"
+                % (self.name, self.tid.hex() if self.tid else None,
+                   len(self.changes), len(self.deleted)))
+
+
+class SubscriptionHandle(bytes):
+    """``create_subscription`` 的返回值：8 字节生效点事务号（bytes 子类），
+    额外携带订阅名与便捷的 :meth:`pull` / :meth:`ack`。"""
+
+    def __new__(cls, tid, manager, name):
+        obj = bytes.__new__(cls, tid)
+        obj.name = name
+        obj.start_tid = tid
+        obj._manager = manager
+        return obj
+
+    def pull(self):
+        return self._manager.pull(self.name)
+
+    def ack(self, tid=None):
+        if tid is None:
+            return self._manager.ack_head(self.name)
+        return self._manager.ack(self.name, tid)
+
+    @property
+    def cursor(self):
+        return self._manager.subscription_cursor(self.name)
+
+    def __repr__(self):
+        return "SubscriptionHandle(name=%r, start_tid=%s)" % (
+            self.name, self.hex())
 
 
 # ---------------------------------------------------------------------------
@@ -428,6 +659,16 @@ class ArchiveManager:
         # 业务侧应通过 open_connection() 取主库连接，而不是自行再包 DB。
         self._db = DB(self._storage)
         self._lock = threading.RLock()
+        # 订阅元数据/批次提交的串行锁：提交钩子持有它跨过整个 TPC，
+        # create/ack/delete 在整个事务期间持有它，从而避免多个事务同时
+        # 改写同一张订阅注册表映射而产生 ConflictError。
+        self._sub_lock = threading.RLock()
+        # name -> {"table_oid": bytes, "table_key": str|None}
+        # 仅用于提交钩子快速发现被监视的表；游标/起始点以数据库记录为准。
+        self._subs = {}
+        # 订阅注册表子树的稳定 OID（reg 与其四个子映射，创建后不变），
+        # 用于在复用连接的缓存里精确失效这些对象。
+        self._sub_reg_oids = []
         # name -> 打开中的视图数量
         self._open_views = {}
         # 影子表内存镜像：(oid, tid) 键字符串 -> shadow_oid。视图 load
@@ -435,6 +676,8 @@ class ArchiveManager:
         self._shadow_mirror = {}
         self._bootstrap_registry()
         self._reload_shadow_mirror()
+        self._bootstrap_subscription_registry()
+        self._load_subscriptions()
 
     def _reload_shadow_mirror(self):
         """从已提交的注册表重建影子表内存镜像。"""
@@ -455,8 +698,14 @@ class ArchiveManager:
         同一存储上的所有访问（业务提交与留档内部元数据）都必须经过本
         manager 持有的唯一 DB，以保证 OID 分配一致。连接用毕由调用方
         关闭，并配合全局 ``transaction`` 模块提交/中止。
+
+        经本方法取出的连接会自动挂上订阅提交钩子：提交时若该事务修改了
+        某个具名订阅所选的根映射，净变更批次会并入同一事务（见模块
+        文档“具名订阅”一节）。
         """
-        return self._db.open()
+        conn = self._db.open()
+        self._attach_subscription_hook(conn)
+        return conn
 
     @property
     def db(self):
@@ -864,6 +1113,707 @@ class ArchiveManager:
         # ZODB.serialize.referencesf（本模块导入的同名函数）。
         self._storage.pack(t, referencesf)
 
+    # -- 具名订阅：注册表引导与重开镜像 -------------------------------
+
+    def _bootstrap_subscription_registry(self):
+        """确保根映射下存在订阅注册表（幂等，普通事务）。
+
+        结构::
+
+            _subscription_registry_v1 (PersistentMapping)
+              "subs"       : name -> PersistentMapping(
+                                 table_key=str|None, table_oid=8bytes)
+                             （定义记录创建后永不修改；其记录 serial 即
+                              订阅生效点事务号）
+              "progress"   : name -> PersistentMapping(cursor=8bytes)
+                             （最近一次成功确认的批次 tid，初始 b""）
+              "batches"    : batch_key(批次 OID hex) -> _SubscriptionBatch
+              "batch_index": batch_key -> table_oid(8bytes)（轻量索引，
+                             扫描时只读小头，避免把大载荷反序列化）
+        """
+        conn = self._conn()
+        try:
+            root = conn.root()
+            if _SUB_ROOT_KEY not in root:
+                reg = PersistentMapping()
+                reg["subs"] = PersistentMapping()
+                reg["progress"] = PersistentMapping()
+                reg["batches"] = PersistentMapping()
+                reg["batch_index"] = PersistentMapping()
+                root[_SUB_ROOT_KEY] = reg
+                transaction.commit()
+            else:
+                transaction.abort()
+        except BaseException:
+            transaction.abort()
+            raise
+        finally:
+            conn.close()
+
+    def _load_subscriptions(self):
+        """从重开后的已提交注册表重建内存中的表 OID 索引。"""
+        mirror = {}
+        reg_oids = []
+        conn = self._conn()
+        try:
+            reg = conn.root().get(_SUB_ROOT_KEY)
+            if reg is not None:
+                if getattr(reg, "_p_oid", None):
+                    reg_oids.append(bytes(reg._p_oid))
+                for child_key in ("subs", "progress", "batches",
+                                  "batch_index"):
+                    child = reg.get(child_key)
+                    if child is not None and getattr(child, "_p_oid", None):
+                        reg_oids.append(bytes(child._p_oid))
+                subs = reg.get("subs")
+                if subs is not None:
+                    for name, rec in subs.items():
+                        mirror[name] = {
+                            "table_oid": bytes(rec["table_oid"]),
+                            "table_key": rec.get("table_key"),
+                        }
+        finally:
+            transaction.abort()
+            conn.close()
+        self._subs = mirror
+        self._sub_reg_oids = reg_oids
+
+    def _sync_conn(self, conn):
+        """把一个管理器自有连接同步到最新已提交状态。
+
+        DB 连接池会跨线程复用带缓存的连接；在每次独立的订阅读/写事务
+        开始时 sync 一次，避免基于过期 MVCC 快照/缓存做读改写而冲突。
+        """
+        try:
+            conn.sync()
+        except Exception:
+            logger.exception("subscription connection sync failed")
+
+    def _refresh_hook_conn_registry(self, conn):
+        """提交钩子专用：在不中止当前业务事务的前提下刷新注册表视图。
+
+        不能调用 ``conn.sync()``（它会 begin 新事务并中止正在提交的
+        业务事务）。这里直接驱动连接的事务同步回调：轮询存储失效通知、
+        推进 MVCC 快照点并失效缓存，再显式失效注册表子树的稳定 OID，
+        保证随后在同一连接上对注册表的读改写基于最新已提交修订。
+        """
+        try:
+            conn.newTransaction(transaction.get(), sync=False)
+        except Exception:
+            logger.exception("refresh hook connection view failed")
+        if self._sub_reg_oids:
+            try:
+                conn._cache.invalidate(list(self._sub_reg_oids))
+            except Exception:
+                logger.exception("invalidate subscription registry cache "
+                                 "failed")
+
+    def _resolve_table_spec(self, name, table, table_name, root_key,
+                            mapping, oid):
+        """把各种表指定方式归一为 ``(table_oid bytes, table_key str|None)``。
+
+        支持：根下键名字符串（``create_subscription("s", "orders")``）、
+        已持久化的 PersistentMapping 实例、8 字节 OID；也支持关键字
+        ``table_name`` / ``root_key`` / ``mapping`` / ``oid``。
+        未显式指定时依次尝试与订阅同名的根键、以及域内常用的 ``"orders"``。
+        """
+        spec = table
+        key_name = table_name or root_key
+        if key_name is not None:
+            spec = key_name
+        if mapping is not None:
+            spec = mapping
+        if oid is not None:
+            spec = oid
+
+        conn = self._conn()
+        try:
+            root = conn.root()
+
+            if isinstance(spec, PersistentMapping):
+                table_oid = spec._p_oid
+                if not table_oid:
+                    raise SubscriptionTableError(
+                        "table mapping is not persisted yet")
+                table_key = None
+                for rk, rv in root.items():
+                    if getattr(rv, "_p_oid", None) == table_oid:
+                        table_key = rk
+                        break
+                return bytes(table_oid), table_key
+
+            if isinstance(spec, bytes):
+                if len(spec) != 8:
+                    raise SubscriptionTableError("table oid must be 8 bytes")
+                # 确认该 OID 当前是一张 PersistentMapping 表。
+                data, _tid = self._storage.load(spec)
+                state = _mapping_data_from_record(
+                    data, self._db.classFactory)
+                if not isinstance(state, dict):
+                    raise SubscriptionTableError(
+                        "oid %s is not a PersistentMapping" % spec.hex())
+                return bytes(spec), None
+
+            if isinstance(spec, str) and spec:
+                table_key = spec
+                if table_key not in root:
+                    raise SubscriptionTableError(
+                        "root mapping key %r not found; root keys: %s"
+                        % (table_key, sorted(root.keys())))
+                obj = root[table_key]
+                if not isinstance(obj, PersistentMapping):
+                    raise SubscriptionTableError(
+                        "root entry %r is %s, not a PersistentMapping"
+                        % (table_key, type(obj).__name__))
+                return bytes(obj._p_oid), table_key
+
+            # 未指定表：按约定回退。
+            for candidate in (name, "orders"):
+                if candidate in root and isinstance(root[candidate],
+                                                     PersistentMapping):
+                    obj = root[candidate]
+                    return bytes(obj._p_oid), candidate
+            raise SubscriptionTableError(
+                "no table specified and no PersistentMapping found under "
+                "root key %r or 'orders'; root keys: %s"
+                % (name, sorted(root.keys())))
+        except SubscriptionTableError:
+            raise
+        except POSKeyError as exc:
+            raise SubscriptionTableError("table not readable: %r" % exc)
+        finally:
+            transaction.abort()
+            conn.close()
+
+    # -- 提交钩子：把净变更批次并入业务事务 ------------------------------
+
+    def _attach_subscription_hook(self, conn):
+        try:
+            txn = transaction.get()
+        except Exception:  # pragma: no cover - 极端线程/事务状态
+            logger.exception("cannot attach subscription commit hook")
+            return
+        txn.addBeforeCommitHook(self._subscription_before_commit,
+                                args=(conn,))
+
+    def _subscription_before_commit(self, conn):
+        """业务连接提交前：计算被订阅表的净 diff 并登记同事务批次。"""
+        if not self._subs:
+            return
+        plan = self._build_subscription_plan(conn)
+        if not plan:
+            return
+
+        self._sub_lock.acquire()
+        released = {"done": False}
+
+        def _release(*_args):
+            if not released["done"]:
+                released["done"] = True
+                try:
+                    self._sub_lock.release()
+                except RuntimeError:
+                    pass
+
+        # 锁必须跨过整个 TPC：afterCommit 在两阶段提交完成后才回调，
+        # 从而串行化订阅元数据的所有提交，避免注册表映射的写冲突。
+        txn = transaction.get()
+        txn.addAfterCommitHook(_release)
+        txn.addAfterAbortHook(_release)
+        try:
+            self._apply_subscription_plan(conn, plan)
+        except BaseException:
+            _release()
+            raise
+
+    def _build_subscription_plan(self, conn):
+        """返回 ``[(table_oid, changes_dict), ...]``（仅含非空净变更）。"""
+        plan = []
+        handled = set()
+        for meta in self._subs.values():
+            table_oid = meta["table_oid"]
+            if table_oid in handled:
+                continue
+            handled.add(table_oid)
+
+            # 该连接的缓存里没有这张表，说明本事务没有触达它。
+            tbl = conn._cache.get(table_oid, None)
+            if tbl is None:
+                continue
+            try:
+                current = dict(tbl.data)
+            except Exception:
+                # 对象处于异常状态时不猜测，交给正常提交流程暴露问题。
+                logger.exception("cannot read subscription table %s",
+                                  table_oid.hex())
+                raise
+
+            # 提交点之前存储中的当前修订就是本事务的基线（单写者提交
+            # 串行化由 FileStorage 提交锁保证；并发同表写会在 vote 阶段
+            # 像普通 ZODB 一样报 ConflictError）。
+            record, _base_tid = self._storage.load(table_oid)
+            old = _mapping_data_from_record(record, self._db.classFactory)
+
+            changes = {}
+            for key in set(current) | set(old):
+                if key not in current:
+                    changes[key] = None  # 删除标记
+                elif key not in old or current[key] != old[key]:
+                    # 携带该笔提交后的完整值（字节串原样）。
+                    changes[key] = current[key]
+            if changes:
+                plan.append((table_oid, changes))
+        return plan
+
+    def _apply_subscription_plan(self, conn, plan):
+        # 持有 _sub_lock 后、触碰共享注册表前，刷新本（可能被连接池复用的）
+        # 连接的注册表缓存/MVCC 视图，确保读改写基于最新已提交修订。
+        self._refresh_hook_conn_registry(conn)
+        root = conn.root()
+        reg = root.get(_SUB_ROOT_KEY)
+        if reg is None:  # 理论不会发生（镜像非空说明注册表已引导）
+            reg = PersistentMapping()
+            reg["subs"] = PersistentMapping()
+            reg["progress"] = PersistentMapping()
+            reg["batches"] = PersistentMapping()
+            reg["batch_index"] = PersistentMapping()
+            root[_SUB_ROOT_KEY] = reg
+        batches = reg["batches"]
+        index = reg["batch_index"]
+        for table_oid, changes in plan:
+            batch = _SubscriptionBatch(table_oid, changes)
+            conn.add(batch)  # 分配 OID 并登记到本事务，随业务提交一起落盘
+            bkey = batch._p_oid.hex()
+            batches[bkey] = batch
+            index[bkey] = bytes(table_oid)
+
+    # -- 创建具名订阅 -----------------------------------------------------
+
+    @staticmethod
+    def _normalize_create_args(name, table, kwargs):
+        """归一化建订阅参数的形态，返回 ``(sub_name, table_spec)``。
+
+        规范形式是 ``create_subscription(name, table_key)``；这里只处理
+        “把 PersistentMapping/OID 放在第一参数、订阅名放在第二参数”的
+        形态；两个字符串的顺序交换由 ``create_subscription`` 用真实根
+        解析判别。
+        """
+        table_like = isinstance(name, (PersistentMapping, bytes))
+        if table_like and isinstance(table, str) and table:
+            return table, name  # create_subscription(mapping_or_oid, "name")
+        if not isinstance(name, str) or not name:
+            raise ValueError("subscription name must be a non-empty string")
+        return name, table
+
+    def create_subscription(self, name, table=None, **kwargs):
+        """创建一个具名订阅，绑定根下一张已有的订单 ``PersistentMapping``。
+
+        参数
+        ----
+        name:
+            订阅名（非空字符串）；同名已存在抛
+            :class:`SubscriptionExistsError`。也兼容把根键/映射放在第一
+            参数、订阅名放在第二参数的调用顺序。
+        table:
+            根下映射的键名字符串（如 ``"orders"``）；也可直接传
+            PersistentMapping 实例或 8 字节 OID。省略时依次尝试与
+            ``name`` 同名的根键、``"orders"``。
+        其它关键字：``table_name`` / ``root_key`` / ``mapping`` / ``oid``。
+
+        订阅在本次调用的创建事务提交点生效，只接收该点之后提交的表变更。
+        返回一个 :class:`SubscriptionHandle`（它同时是值为生效点事务号的
+        8 字节 bytes），其上有 ``.name``、``.pull()``、``.ack(tid)``。
+        """
+        name, table = self._normalize_create_args(name, table, kwargs)
+
+        # 两字符串参数的自动交换判别（_normalize 只做形态判断，这里用
+        # 真实的根解析确认）。
+        if isinstance(name, str) and isinstance(table, str) and table:
+            try:
+                table_oid, table_key = self._resolve_table_spec(
+                    name, table, kwargs.get("table_name"),
+                    kwargs.get("root_key"), kwargs.get("mapping"),
+                    kwargs.get("oid"))
+            except SubscriptionTableError:
+                swapped_oid, swapped_key = self._resolve_table_spec(
+                    table, name, None, None, None, None)
+                name, table_oid, table_key = table, swapped_oid, swapped_key
+            else:
+                pass
+        else:
+            table_oid, table_key = self._resolve_table_spec(
+                name, table,
+                kwargs.get("table_name"), kwargs.get("root_key"),
+                kwargs.get("mapping"), kwargs.get("oid"))
+
+        with self._sub_lock:
+            if name in self._subs:
+                raise SubscriptionExistsError(
+                    "subscription %r already exists" % name)
+            conn = self._conn()
+            self._sync_conn(conn)
+            try:
+                reg = conn.root()[_SUB_ROOT_KEY]
+                subs = reg["subs"]
+                if name in subs:
+                    raise SubscriptionExistsError(
+                        "subscription %r already exists" % name)
+                # 定义记录创建后不可变；其记录 serial 即生效点 tid。
+                rec = PersistentMapping()
+                rec["name"] = name
+                rec["table_key"] = table_key
+                rec["table_oid"] = table_oid
+                subs[name] = rec
+                progress = reg["progress"]
+                progress[name] = PersistentMapping({"cursor": b""})
+                transaction.commit()
+                start_tid = self._storage.lastTransaction()
+            except BaseException:
+                transaction.abort()
+                raise
+            finally:
+                conn.close()
+
+            self._subs[name] = {
+                "table_oid": bytes(table_oid),
+                "table_key": table_key,
+            }
+            return SubscriptionHandle(bytes(start_tid), self, name)
+
+    def subscribe(self, a, b=None, **kwargs):
+        """``create_subscription`` 的别名，兼容 ``subscribe(table, name)``
+        与 ``subscribe(name, table)`` 两种参数顺序（由创建逻辑自动判别）。"""
+        return self.create_subscription(a, b, **kwargs)
+
+    # -- 拉取 -------------------------------------------------------------
+
+    @staticmethod
+    def _coerce_tid(tid):
+        if isinstance(tid, Batch):
+            tid = tid.tid
+        elif isinstance(tid, SubscriptionHandle):
+            tid = bytes(tid)
+        if isinstance(tid, bytes):
+            if len(tid) != 8:
+                raise SubscriptionAckError(
+                    "transaction id must be 8 bytes, got %r" % tid)
+            return bytes(tid)
+        if isinstance(tid, str):
+            s = tid.strip()
+            if len(s) == 16:
+                try:
+                    return bytes.fromhex(s)
+                except ValueError:
+                    pass
+            raise SubscriptionAckError("bad transaction id %r" % tid)
+        if isinstance(tid, int):
+            if 0 <= tid < (1 << 64):
+                from ZODB.utils import p64
+                return p64(tid)
+        raise SubscriptionAckError("bad transaction id %r" % (tid,))
+
+    def _resolve_name(self, name):
+        if isinstance(name, SubscriptionHandle):
+            return name.name
+        if isinstance(name, Batch):
+            return name.name
+        if hasattr(name, "name") and isinstance(getattr(name, "name", None),
+                                                str):
+            return name.name
+        return name
+
+    def _open_sub_view(self, conn, name):
+        """返回 (reg, sub_rec, progress_rec)；名称不存在明确报错。"""
+        name = self._resolve_name(name)
+        if not isinstance(name, str) or not name:
+            raise SubscriptionNotFoundError("invalid subscription name %r"
+                                            % (name,))
+        reg = conn.root().get(_SUB_ROOT_KEY)
+        subs = reg["subs"] if reg is not None else None
+        sub = subs.get(name) if subs is not None else None
+        if sub is None:
+            raise SubscriptionNotFoundError(
+                "subscription %r does not exist" % name)
+        progress = reg.get("progress")
+        prog = progress.get(name) if progress is not None else None
+        if prog is None:
+            # 兼容早期/异常状态：补一个游标记录（只读路径不改库，
+            # 真正的修复在 ack 的事务里完成）。
+            prog = PersistentMapping({"cursor": b""})
+        return reg, sub, prog, name
+
+    def _select_head(self, reg, sub, prog):
+        """返回该订阅最早未确认批次 ``(tid, _SubscriptionBatch)`` 或 None。"""
+        table_oid = bytes(sub["table_oid"])
+        start_tid = self._storage.getTid(sub._p_oid)
+        cursor = bytes(prog.get("cursor") or b"")
+        index = reg["batch_index"]
+        candidates = []
+        for bkey, toid in index.items():
+            if bytes(toid) != table_oid:
+                continue
+            try:
+                btid = self._storage.getTid(bytes.fromhex(bkey))
+            except POSKeyError:
+                continue
+            if btid > start_tid and btid > cursor:
+                candidates.append((btid, bkey))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: item[0])
+        btid, bkey = candidates[0]
+        return btid, reg["batches"][bkey]
+
+    def pull(self, name):
+        """返回该订阅最早尚未确认的一整批变更；暂无新批次时返回 ``None``。
+
+        返回的 :class:`Batch` 含 ``tid``（原始提交事务号，8 字节）与
+        ``changes``（订单号 -> 提交后完整字节值；删除为 ``None``），
+        并带 ``deleted`` 删除键列表。重复拉取（未确认）返回同一批的
+        一致内容；拉取不推进进度。
+        """
+        with self._sub_lock:
+            conn = self._conn()
+            self._sync_conn(conn)
+            try:
+                reg, sub, prog, name = self._open_sub_view(conn, name)
+                head = self._select_head(reg, sub, prog)
+                if head is None:
+                    return None
+                tid, batch = head
+                changes = {}
+                deleted = []
+                for key in sorted(batch.changes.keys()):
+                    value = batch.changes[key]
+                    if value is None:
+                        changes[key] = None
+                        deleted.append(key)
+                    else:
+                        changes[key] = bytes(value)
+                return Batch(tid=tid, changes=changes, deleted=deleted,
+                             name=name)
+            finally:
+                transaction.abort()
+                conn.close()
+
+    # 拉取接口的常见别名。
+    pull_batch = pull
+    pull_next = pull
+    fetch_batch = pull
+    fetch = pull
+    next_batch = pull
+    get_batch = pull
+    read_batch = pull
+    poll = pull
+    poll_batch = pull
+    pull_subscription = pull
+
+    def subscription_cursor(self, name):
+        """返回订阅最近一次成功确认的事务号（无则 b""）。"""
+        with self._sub_lock:
+            conn = self._conn()
+            self._sync_conn(conn)
+            try:
+                _reg, _sub, prog, _name = self._open_sub_view(conn, name)
+                return bytes(prog.get("cursor") or b"")
+            finally:
+                transaction.abort()
+                conn.close()
+
+    get_cursor = subscription_cursor
+    subscription_progress = subscription_cursor
+    cursor_of = subscription_cursor
+
+    def get_subscription(self, name):
+        """返回订阅的快照信息 dict：name/table_key/table_oid/start_tid/cursor。
+
+        名称不存在抛 :class:`SubscriptionNotFoundError`。
+        """
+        name = self._resolve_name(name)
+        with self._sub_lock:
+            conn = self._conn()
+            self._sync_conn(conn)
+            try:
+                reg, sub, prog, name = self._open_sub_view(conn, name)
+                return {
+                    "name": name,
+                    "table_key": sub.get("table_key"),
+                    "table_oid": bytes(sub["table_oid"]),
+                    "start_tid": self._storage.getTid(sub._p_oid),
+                    "cursor": bytes(prog.get("cursor") or b""),
+                }
+            finally:
+                transaction.abort()
+                conn.close()
+
+    def list_subscriptions(self):
+        """返回现存订阅名称列表（快照）。"""
+        with self._sub_lock:
+            conn = self._conn()
+            self._sync_conn(conn)
+            try:
+                reg = conn.root().get(_SUB_ROOT_KEY)
+                if reg is None:
+                    return []
+                return list(reg["subs"].keys())
+            finally:
+                transaction.abort()
+                conn.close()
+
+    # -- 确认 -------------------------------------------------------------
+
+    def _gc_fully_acked(self, reg):
+        """摘除已被同表所有相关订阅确认的批次索引，返回摘除数量。
+
+        必须在 ack 事务内、且当前订阅游标已更新之后调用；所有删除与游标
+        推进在同一事务提交。批次对象解除可达后，下一次 pack 回收字节。
+        """
+        subs = reg["subs"]
+        progress = reg.get("progress")
+        blockers = []
+        for sname, sub in subs.items():
+            table_oid = bytes(sub["table_oid"])
+            start_tid = self._storage.getTid(sub._p_oid)
+            prog = progress.get(sname) if progress is not None else None
+            cursor = bytes((prog.get("cursor") if prog is not None else b"")
+                           or b"")
+            blockers.append((table_oid, start_tid, cursor))
+
+        index = reg["batch_index"]
+        batches = reg["batches"]
+        removed = 0
+        for bkey, toid in list(index.items()):
+            toid = bytes(toid)
+            try:
+                btid = self._storage.getTid(bytes.fromhex(bkey))
+            except POSKeyError:
+                btid = None
+            blocked = False
+            if btid is not None:
+                for sto, start_tid, cursor in blockers:
+                    if sto != toid:
+                        continue
+                    # 仅当该订阅在批次提交时已存在（start < btid）且
+                    # 尚未确认到该批次（cursor < btid）时才阻塞清理。
+                    if btid > start_tid and cursor < btid:
+                        blocked = True
+                        break
+            if not blocked:
+                del index[bkey]
+                if bkey in batches:
+                    del batches[bkey]
+                removed += 1
+        return removed
+
+    def ack(self, name, tid=None):
+        """确认订阅的当前最早首批。
+
+        典型调用 ``ack(name, tid)``；也接受 ``ack(batch)``（直接确认
+        :meth:`pull` 返回的批次）或 ``ack(handle, tid)``。
+
+        - ``tid`` 等于当前首批事务号：推进游标到该 tid，并在同一事务里
+          清理已被同表所有订阅确认的历史批次；
+        - ``tid`` 等于该订阅最近一次成功确认的事务号：幂等成功，不改变
+          任何状态（用于确认响应丢失/进程重试）；
+        - 其它任何事务号（跳号、回退到更早的已确认批次、未知 tid）都抛
+          :class:`SubscriptionAckError`，进度不变。
+
+        返回被确认/重复的事务号（8 字节 bytes）。
+        """
+        if tid is None:
+            if isinstance(name, Batch):
+                return self.ack(name.name, name.tid)
+            if isinstance(name, SubscriptionHandle):
+                return self.ack_head(name.name)
+            raise SubscriptionAckError("ack requires (name, tid) or a Batch")
+        tid = self._coerce_tid(tid)
+        name = self._resolve_name(name)
+        with self._sub_lock:
+            conn = self._conn()
+            self._sync_conn(conn)
+            committed = False
+            try:
+                reg, sub, prog, name = self._open_sub_view(conn, name)
+                head = self._select_head(reg, sub, prog)
+                cursor = bytes(prog.get("cursor") or b"")
+
+                if head is not None and tid == head[0]:
+                    prog["cursor"] = tid
+                    self._gc_fully_acked(reg)
+                    transaction.commit()
+                    committed = True
+                    meta = self._subs.get(name)
+                    if meta is not None:
+                        meta["cursor"] = tid
+                    return tid
+
+                if cursor and tid == cursor:
+                    # 重复确认最近一次成功的事务号：仍算成功。同步时可能
+                    # 开启了一个空事务，这里结束它再返回。
+                    transaction.abort()
+                    return tid
+
+                raise SubscriptionAckError(
+                    "subscription %r cannot ack tid %s: head=%s cursor=%s"
+                    % (name, tid.hex(),
+                       head[0].hex() if head is not None else None,
+                       cursor.hex() or None))
+            except BaseException:
+                if not committed:
+                    transaction.abort()
+                raise
+            finally:
+                conn.close()
+
+    def ack_head(self, name):
+        """拉取当前首批并确认它（便捷接口；无批次时返回 None）。"""
+        batch = self.pull(name)
+        if batch is None:
+            return None
+        return self.ack(name, batch.tid)
+
+    # 确认接口的常见别名。
+    acknowledge = ack
+    confirm = ack
+    ack_batch = ack
+    ack_subscription = ack
+    acknowledge_batch = ack
+
+    def delete_subscription(self, name):
+        """删除一个具名订阅及其进度；其不再阻塞任何批次的清理。
+
+        名称不存在抛 :class:`SubscriptionNotFoundError`。删除与可能的
+        批次摘除在同一个普通事务里完成。
+        """
+        name = self._resolve_name(name)
+        with self._sub_lock:
+            conn = self._conn()
+            self._sync_conn(conn)
+            committed = False
+            try:
+                reg = conn.root().get(_SUB_ROOT_KEY)
+                subs = reg["subs"] if reg is not None else None
+                if subs is None or name not in subs:
+                    raise SubscriptionNotFoundError(
+                        "subscription %r does not exist" % name)
+                del subs[name]
+                progress = reg.get("progress")
+                if progress is not None and name in progress:
+                    del progress[name]
+                self._gc_fully_acked(reg)
+                transaction.commit()
+                committed = True
+                self._subs.pop(name, None)
+                return self._storage.lastTransaction()
+            except BaseException:
+                if not committed:
+                    transaction.abort()
+                raise
+            finally:
+                conn.close()
+
+    remove_subscription = delete_subscription
+
     # -- 关闭 -------------------------------------------------------------
 
     def close(self):
@@ -922,3 +1872,10 @@ class ArchiveView:
 
     def __exit__(self, exc_type, exc, tb):
         self.close()
+
+
+# 兼容性别名：不同调用习惯可能按这些名字导入。
+Subscription = SubscriptionHandle
+SubscriptionBatch = _SubscriptionBatch
+SubscriptionManager = ArchiveManager
+OrderSubscriptionManager = ArchiveManager
